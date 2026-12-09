@@ -1,0 +1,101 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Registered color tokens interpolate when the theme class changes. */
+@property --bg { syntax: "<color>"; inherits: true; initial-value: #f5f5f7; }
+@property --surface { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --surface-2 { syntax: "<color>"; inherits: true; initial-value: #fafafc; }
+@property --sidebar { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --text { syntax: "<color>"; inherits: true; initial-value: #202124; }
+@property --muted { syntax: "<color>"; inherits: true; initial-value: #737780; }
+@property --muted-2 { syntax: "<color>"; inherits: true; initial-value: #999ba2; }
+@property --border { syntax: "<color>"; inherits: true; initial-value: #e5e5e7; }
+@property --border-strong { syntax: "<color>"; inherits: true; initial-value: #d8d9de; }
+@property --hover { syntax: "<color>"; inherits: true; initial-value: #f2f2f4; }
+@property --selected { syntax: "<color>"; inherits: true; initial-value: #eeeeee; }
+@property --button { syntax: "<color>"; inherits: true; initial-value: #171717; }
+@property --button-text { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #7770a4; }
+@property --accent-soft { syntax: "<color>"; inherits: true; initial-value: #f0eef7; }
+@property --green { syntax: "<color>"; inherits: true; initial-value: #5c8b6b; }
+@property --green-soft { syntax: "<color>"; inherits: true; initial-value: #eef6ef; }
+@property --red { syntax: "<color>"; inherits: true; initial-value: #bb6464; }
+@property --password-good { syntax: "<color>"; inherits: true; initial-value: #27613a; }
+
+/* Tailwind semantic colors are the single source for both appearances. */
+@theme inline {
+  --color-canvas: var(--bg);
+  --color-panel: var(--surface);
+  --color-panel-subtle: var(--surface-2);
+  --color-ink: var(--text);
+  --color-ink-muted: var(--muted);
+  --color-line: var(--border);
+  --color-action: var(--button);
+  --color-action-label: var(--button-text);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --font-display: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+:root {
+  color-scheme: light;
+  transition: --bg 200ms ease, --surface 200ms ease, --surface-2 200ms ease,
+    --sidebar 200ms ease, --text 200ms ease, --muted 200ms ease, --muted-2 200ms ease,
+    --border 200ms ease, --border-strong 200ms ease, --hover 200ms ease,
+    --selected 200ms ease, --button 200ms ease, --button-text 200ms ease,
+    --accent 200ms ease, --accent-soft 200ms ease, --green 200ms ease,
+    --green-soft 200ms ease, --red 200ms ease, --password-good 200ms ease;
+  --bg: #f5f5f7;
+  --surface: #fff;
+  --surface-2: #fafafc;
+  --sidebar: #fff;
+  --text: #202124;
+  --muted: #737780;
+  --muted-2: #999ba2;
+  --border: #e5e5e7;
+  --border-strong: #d8d9de;
+  --hover: #f2f2f4;
+  --selected: #eeeeF0;
+  --button: #171717;
+  --button-text: #fff;
+  --accent: #7770a4;
+  --accent-soft: #f0eef7;
+  --green: #5c8b6b;
+  --green-soft: #eef6ef;
+  --red: #bb6464;
+  --password-good: #27613a;
+  --shadow: 0 12px 36px rgb(29 31 37 / 10%);
+}
+
+:root.dark {
+  color-scheme: dark;
+  --bg: #111820;
+  --surface: #192532;
+  --surface-2: #202f3d;
+  --sidebar: #151f2b;
+  --text: #f5f7fa;
+  --muted: #a7b4c2;
+  --muted-2: #8798a8;
+  --border: #2c3b49;
+  --border-strong: #3a4b59;
+  --hover: #253443;
+  --selected: #293b4d;
+  --button: #dce8f5;
+  --button-text: #15202b;
+  --accent: #9bb8d5;
+  --accent-soft: #263746;
+  --green: #8ab29a;
+  --green-soft: #22382f;
+  --red: #d88b8b;
+  --password-good: #73e091;
+  --shadow: 0 16px 40px rgb(0 0 0 / 26%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { transition: none; }
+}
+
+@layer components {
+  .button-primary { @apply bg-action text-action-label; }
+  .button-secondary { @apply bg-panel text-ink; }
+}
