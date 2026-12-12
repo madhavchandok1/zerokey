@@ -17,10 +17,12 @@
 @property --button-text { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
 @property --accent { syntax: "<color>"; inherits: true; initial-value: #7770a4; }
 @property --accent-soft { syntax: "<color>"; inherits: true; initial-value: #f0eef7; }
-@property --green { syntax: "<color>"; inherits: true; initial-value: #5c8b6b; }
+@property --green { syntax: "<color>"; inherits: true; initial-value: #8fef45; }
+@property --green-bright { syntax: "<color>"; inherits: true; initial-value: #7cfc00; }
 @property --green-soft { syntax: "<color>"; inherits: true; initial-value: #eef6ef; }
-@property --red { syntax: "<color>"; inherits: true; initial-value: #bb6464; }
-@property --password-good { syntax: "<color>"; inherits: true; initial-value: #27613a; }
+@property --red { syntax: "<color>"; inherits: true; initial-value: #ff3659; }
+@property --password-good { syntax: "<color>"; inherits: true; initial-value: #9cf64b; }
+@property --strength-meter { syntax: "<color>"; inherits: true; initial-value: #39ff14; }
 
 /* Tailwind semantic colors are the single source for both appearances. */
 @theme inline {
@@ -44,7 +46,9 @@
     --border 200ms ease, --border-strong 200ms ease, --hover 200ms ease,
     --selected 200ms ease, --button 200ms ease, --button-text 200ms ease,
     --accent 200ms ease, --accent-soft 200ms ease, --green 200ms ease,
-    --green-soft 200ms ease, --red 200ms ease, --password-good 200ms ease;
+    --green-bright 200ms ease,
+    --green-soft 200ms ease, --red 200ms ease, --password-good 200ms ease,
+    --strength-meter 200ms ease;
   --bg: #f5f5f7;
   --surface: #fff;
   --surface-2: #fafafc;
@@ -60,10 +64,12 @@
   --button-text: #fff;
   --accent: #7770a4;
   --accent-soft: #f0eef7;
-  --green: #5c8b6b;
-  --green-soft: #eef6ef;
-  --red: #bb6464;
-  --password-good: #27613a;
+  --green: #237a35;
+  --green-bright: #7cfc00;
+  --green-soft: #e8f8e9;
+  --red: #c21833;
+  --password-good: #1b7c2d;
+  --strength-meter: #39ff14;
   --shadow: 0 12px 36px rgb(29 31 37 / 10%);
 }
 
@@ -84,10 +90,12 @@
   --button-text: #15202b;
   --accent: #9bb8d5;
   --accent-soft: #263746;
-  --green: #8ab29a;
-  --green-soft: #22382f;
-  --red: #d88b8b;
-  --password-good: #73e091;
+  --green: #8fef45;
+  --green-bright: #7cfc00;
+  --green-soft: #243c28;
+  --red: #ff526a;
+  --password-good: #9cf64b;
+  --strength-meter: #39ff14;
   --shadow: 0 16px 40px rgb(0 0 0 / 26%);
 }
 

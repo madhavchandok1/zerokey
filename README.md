@@ -9,18 +9,25 @@ ZeroKey is a self-hosted password manager with a React frontend and a FastAPI ba
 
 ## Start the app
 
-In one terminal, start the API:
+On Windows, run the single launcher from the project folder:
+
+```powershell
+ powershell -ExecutionPolicy Bypass -File .\start.ps1
+```
+
+The launcher prepares missing local dependencies and opens the API and frontend in separate terminal windows. The frontend is at `http://localhost:5173`; the API docs are at `http://127.0.0.1:8000/docs`.
+
+You can also start the services manually:
 
 ```powershell
 cd backend
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-Copy-Item .env.example .env
 python -m uvicorn app.main:app --reload
 ```
 
-In another terminal, start the frontend:
+In a second terminal:
 
 ```powershell
 cd frontend
@@ -31,6 +38,8 @@ npm run dev
 Open the Vite URL printed in the terminal (normally `http://localhost:5173`). The API listens on `http://127.0.0.1:8000`; interactive API docs are at `/docs`.
 
 Set `VITE_API_URL` in `frontend/.env.local` if the API is hosted elsewhere. Set `ZEROKEY_SESSION_SECRET` to a randomly generated secret in `backend/.env` before deployment. `ZEROKEY_DATABASE_URL` defaults to `sqlite:///./zerokey.db`; the file is created in the backend working directory.
+
+Account-password reset codes are delivered through a webhook. Configure `ZEROKEY_PASSWORD_RESET_WEBHOOK_URL` in `backend/.env` when the delivery endpoint is ready. The API sends a JSON payload with `event`, `email`, `code`, and `expires_in_minutes` (10); if configured, `ZEROKEY_PASSWORD_RESET_WEBHOOK_SECRET` is sent in the `X-ZeroKey-Webhook-Secret` header. Until a webhook URL is configured, reset requests are unavailable and the UI explains that delivery is not configured. Use a trusted HTTPS endpoint.
 
 ## Build and checks
 

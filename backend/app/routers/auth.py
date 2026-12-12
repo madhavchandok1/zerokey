@@ -2,19 +2,24 @@ from __future__ import annotations
 
 import secrets
 import time
+import hashlib
+import hmac
+import logging
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from uuid import uuid4
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import get_db
 from ..dependencies import AuthContext, current_auth
-from ..models import AuditEvent, User, UserSession, UserSettings, Vault
-from ..schemas import LoginIn, PasswordChangeIn, ProfilePatch, RegisterIn, SessionOut, UserOut
+from ..models import AuditEvent, MfaRecoveryCode, PasswordResetChallenge, User, UserSession, UserSettings, Vault
+from ..schemas import LoginIn, MfaSetupIn, PasswordChangeIn, PasswordResetConfirmIn, PasswordResetRequestIn, ProfilePatch, RegisterIn, SessionOut, TotpVerifyIn, UserOut
 from ..security import (
     decrypt_totp_secret, encrypt_totp_secret, hash_password, hash_token,
     new_session_token, new_totp_secret, session_expiry, totp_code,
@@ -23,6 +28,8 @@ from ..security import (
 
 router = APIRouter(prefix="/api/auth", tags=["authentication"])
 _failed_logins: dict[str, deque[float]] = defaultdict(deque)
+_password_reset_requests: dict[str, deque[float]] = defaultdict(deque)
+logger = logging.getLogger(__name__)
 
 
 def _audit(db: Session, user_id: str, action: str) -> None:
@@ -55,6 +62,20 @@ def _check_login_limit(key: str) -> None:
         raise HTTPException(status_code=429, detail="Too many sign-in attempts. Try again in 15 minutes.")
 
 
+def _check_password_reset_limit(key: str) -> None:
+    requests = _password_reset_requests[key]
+    now = time.monotonic()
+    while requests and requests[0] < now - 3600:
+        requests.popleft()
+    if len(requests) >= 4:
+        raise HTTPException(status_code=429, detail="Too many reset attempts. Try again in an hour.")
+    requests.append(now)
+
+
+def _password_reset_code_hash(code: str) -> str:
+    return hmac.new(settings.session_secret.encode(), code.encode(), hashlib.sha256).hexdigest()
+
+
 @router.post("/register", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterIn, db: Session = Depends(get_db)) -> SessionOut:
     email = str(payload.email).strip().lower()
@@ -81,11 +102,19 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)) -> 
         _failed_logins[key].append(time.monotonic())
         raise HTTPException(status_code=401, detail="Email or account password is incorrect")
     if user.mfa_enabled:
-        if not payload.totp_code or not user.mfa_secret_encrypted:
+        if not payload.totp_code and not payload.recovery_code:
             raise HTTPException(status_code=401, detail="A verification code is required", headers={"X-MFA-Required": "true"})
-        if not verify_totp(decrypt_totp_secret(user.mfa_secret_encrypted), payload.totp_code):
+        valid_totp = bool(payload.totp_code and user.mfa_secret_encrypted and verify_totp(decrypt_totp_secret(user.mfa_secret_encrypted), payload.totp_code))
+        recovery_used = False
+        if not valid_totp and payload.recovery_code:
+            recovery_hash = hash_token(payload.recovery_code.replace("-", "").strip().upper())
+            consumed = db.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user.id, MfaRecoveryCode.code_hash == recovery_hash))
+            recovery_used = consumed.rowcount == 1
+        if not valid_totp and not recovery_used:
             _failed_logins[key].append(time.monotonic())
             raise HTTPException(status_code=401, detail="Verification code is incorrect", headers={"X-MFA-Required": "true"})
+        if recovery_used:
+            _audit(db, user.id, "mfa_recovery_code_used")
     _failed_logins.pop(key, None)
     _audit(db, user.id, "signed_in")
     db.commit()
@@ -133,39 +162,143 @@ def change_password(payload: PasswordChangeIn, auth: AuthContext = Depends(curre
     return Response(status_code=204)
 
 
-@router.post("/mfa/setup")
-def setup_mfa(auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> dict[str, str | bool]:
-    secret = new_totp_secret()
-    auth.user.mfa_pending_secret_encrypted = encrypt_totp_secret(secret)
+@router.post("/password-reset/request", status_code=202)
+def request_password_reset(payload: PasswordResetRequestIn, request: Request, db: Session = Depends(get_db)) -> dict[str, str]:
+    if not settings.password_reset_webhook_url:
+        raise HTTPException(status_code=503, detail="Password reset delivery is not configured yet. Contact your ZeroKey administrator.")
+    _check_password_reset_limit(request.client.host if request.client else "unknown")
+    email = str(payload.email).strip().lower()
+    user = db.scalar(select(User).where(User.email == email))
+    if not user:
+        return {"message": "If an account exists for that email, a reset code will be sent."}
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    challenge = db.get(PasswordResetChallenge, user.id)
+    if challenge:
+        db.delete(challenge)
+        db.flush()
+    db.add(PasswordResetChallenge(
+        user_id=user.id,
+        code_hash=_password_reset_code_hash(code),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        attempts=0,
+    ))
     db.commit()
-    label = f"ZeroKey:{auth.user.email}"
-    uri = f"otpauth://totp/{label}?secret={secret}&issuer=ZeroKey&algorithm=SHA1&digits=6&period=30"
-    return {"secret": secret, "provisioning_uri": uri, "enabled": False}
+    headers = {"Content-Type": "application/json"}
+    if settings.password_reset_webhook_secret:
+        headers["X-ZeroKey-Webhook-Secret"] = settings.password_reset_webhook_secret
+    try:
+        response = httpx.post(
+            settings.password_reset_webhook_url,
+            json={"event": "account_password_reset", "email": email, "code": code, "expires_in_minutes": 10},
+            headers=headers,
+            timeout=8,
+        )
+        response.raise_for_status()
+    except httpx.HTTPError:
+        db.delete(challenge)
+        db.commit()
+        logger.warning("Account password reset webhook delivery failed")
+    return {"message": "If an account exists for that email, a reset code will be sent."}
 
 
-@router.post("/mfa/confirm", status_code=204, response_class=Response, response_model=None)
-def confirm_mfa(payload: dict, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> Response:
-    code = str(payload.get("code", ""))
-    pending = auth.user.mfa_pending_secret_encrypted
-    if not pending or not verify_totp(decrypt_totp_secret(pending), code):
-        raise HTTPException(status_code=400, detail="Verification code is incorrect")
-    auth.user.mfa_secret_encrypted = pending
-    auth.user.mfa_pending_secret_encrypted = None
-    auth.user.mfa_enabled = True
-    _audit(db, auth.user.id, "mfa_enabled")
+@router.post("/password-reset/confirm", status_code=204, response_class=Response, response_model=None)
+def confirm_password_reset(payload: PasswordResetConfirmIn, request: Request, db: Session = Depends(get_db)) -> Response:
+    _check_login_limit(f"password-reset-confirm:{request.client.host if request.client else 'unknown'}")
+    email = str(payload.email).strip().lower()
+    user = db.scalar(select(User).where(User.email == email))
+    if not user:
+        raise HTTPException(status_code=400, detail="Reset code is invalid or expired")
+    challenge = db.get(PasswordResetChallenge, user.id)
+    if not challenge:
+        raise HTTPException(status_code=400, detail="Reset code is invalid or expired")
+    expiry = challenge.expires_at if challenge.expires_at.tzinfo else challenge.expires_at.replace(tzinfo=timezone.utc)
+    if expiry <= datetime.now(timezone.utc) or challenge.attempts >= 5:
+        db.delete(challenge)
+        db.commit()
+        raise HTTPException(status_code=400, detail="Reset code is invalid or expired")
+    if not hmac.compare_digest(challenge.code_hash, _password_reset_code_hash(payload.code)):
+        challenge.attempts += 1
+        db.commit()
+        raise HTTPException(status_code=400, detail="Reset code is invalid or expired")
+
+    user.account_password_hash = hash_password(payload.new_password)
+    db.delete(challenge)
+    for session in db.scalars(select(UserSession).where(UserSession.user_id == user.id, UserSession.revoked.is_(False))):
+        session.revoked = True
+    _audit(db, user.id, "account_password_reset")
     db.commit()
     return Response(status_code=204)
 
 
+@router.post("/mfa/setup")
+def setup_mfa(payload: MfaSetupIn, request: Request, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> dict[str, str | bool]:
+    limit_key = _rate_limit_key(request, auth.user.email)
+    _check_login_limit(limit_key)
+    if auth.user.mfa_enabled:
+        raise HTTPException(status_code=409, detail="Authenticator app protection is already enabled")
+    if not verify_password(auth.user.account_password_hash, payload.current_password):
+        _failed_logins[limit_key].append(time.monotonic())
+        raise HTTPException(status_code=400, detail="Account password is incorrect")
+    _failed_logins.pop(limit_key, None)
+    secret = new_totp_secret()
+    auth.user.mfa_pending_secret_encrypted = encrypt_totp_secret(secret)
+    db.commit()
+    label = quote(f"ZeroKey:{auth.user.email}", safe=":")
+    uri = f"otpauth://totp/{label}?secret={secret}&issuer=ZeroKey&algorithm=SHA1&digits=6&period=30"
+    return {"secret": secret, "provisioning_uri": uri, "enabled": False}
+
+
+@router.post("/mfa/cancel", status_code=204, response_class=Response, response_model=None)
+def cancel_mfa_setup(auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> Response:
+    if not auth.user.mfa_enabled:
+        auth.user.mfa_pending_secret_encrypted = None
+        db.commit()
+    return Response(status_code=204)
+
+
+@router.post("/mfa/confirm")
+def confirm_mfa(payload: TotpVerifyIn, request: Request, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> dict[str, list[str]]:
+    limit_key = _rate_limit_key(request, auth.user.email)
+    _check_login_limit(limit_key)
+    code = payload.code
+    pending = auth.user.mfa_pending_secret_encrypted
+    if not pending or not verify_totp(decrypt_totp_secret(pending), code):
+        _failed_logins[limit_key].append(time.monotonic())
+        raise HTTPException(status_code=400, detail="Verification code is incorrect")
+    _failed_logins.pop(limit_key, None)
+    auth.user.mfa_secret_encrypted = pending
+    auth.user.mfa_pending_secret_encrypted = None
+    auth.user.mfa_enabled = True
+    recovery_codes = [secrets.token_hex(10).upper() for _ in range(10)]
+    for recovery_code in recovery_codes:
+        db.add(MfaRecoveryCode(user_id=auth.user.id, code_hash=hash_token(recovery_code)))
+    _audit(db, auth.user.id, "mfa_enabled")
+    db.commit()
+    return {"recovery_codes": recovery_codes}
+
+
 @router.post("/mfa/disable", status_code=204, response_class=Response, response_model=None)
-def disable_mfa(payload: dict, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> Response:
+def disable_mfa(payload: dict, request: Request, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> Response:
+    limit_key = _rate_limit_key(request, auth.user.email)
+    _check_login_limit(limit_key)
     current = auth.user.mfa_secret_encrypted
     code = str(payload.get("code", ""))
-    if not current or not verify_totp(decrypt_totp_secret(current), code):
+    valid_totp = bool(current and code and verify_totp(decrypt_totp_secret(current), code))
+    recovery_code = str(payload.get("recovery_code", ""))
+    recovery_used = False
+    if not valid_totp and recovery_code:
+        recovery_hash = hash_token(recovery_code.replace("-", "").strip().upper())
+        consumed = db.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == auth.user.id, MfaRecoveryCode.code_hash == recovery_hash))
+        recovery_used = consumed.rowcount == 1
+    if not valid_totp and not recovery_used:
+        _failed_logins[limit_key].append(time.monotonic())
         raise HTTPException(status_code=400, detail="Verification code is incorrect")
+    _failed_logins.pop(limit_key, None)
     auth.user.mfa_secret_encrypted = None
     auth.user.mfa_pending_secret_encrypted = None
     auth.user.mfa_enabled = False
+    db.query(MfaRecoveryCode).filter(MfaRecoveryCode.user_id == auth.user.id).delete(synchronize_session=False)
     _audit(db, auth.user.id, "mfa_disabled")
     db.commit()
     return Response(status_code=204)

@@ -1,4 +1,4 @@
-import type { VaultEnvelope } from '../services/api'
+import type { EncryptedVaultRecord, VaultKeyEnvelope } from '../services/api'
 import type { VaultItem } from '../types'
 
 export const DEFAULT_KDF: {memory:number;iterations:number;parallelism:number} = { memory: 65536, iterations: 3, parallelism: 1 }
@@ -32,80 +32,113 @@ async function deriveRecoveryKey(recoveryKey:string,salt:Uint8Array):Promise<Cry
   return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:source(salt),info:source(encoder.encode('zerokey-recovery-v1'))},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])
 }
 
-export type NewVault = {envelope:VaultEnvelope;dataKey:CryptoKey;recoveryKey?:string}
+export type NewRecordVault={keyEnvelope:VaultKeyEnvelope;dataKey:CryptoKey;recoveryKey?:string}
 export type VaultContents = {items:VaultItem[];folders:string[]}
-function parseContents(value:unknown):VaultContents{
-  if(Array.isArray(value)){const items=value as VaultItem[];return {items,folders:[...new Set(items.map(item=>item.folder).filter((folder):folder is string=>!!folder))]}}
-  if(value&&typeof value==='object'&&'items' in value&&Array.isArray(value.items)){
-    const contents=value as {items:VaultItem[];folders?:unknown}
-    return {items:contents.items,folders:Array.isArray(contents.folders)?contents.folders.filter((folder):folder is string=>typeof folder==='string'):[]}
+
+export async function createVaultKeyEnvelope(masterPassword:string,enableRecovery:boolean,recoveryCode?:string):Promise<NewRecordVault>{
+  const salt=randomBytes(16),wrapIv=randomBytes(12),rawDek=randomBytes(32)
+  let kdf:Uint8Array|undefined,recoveryKey:string|undefined
+  try{
+    kdf=await deriveArgon2(masterPassword,salt)
+    const wrappingKey=await importAes(kdf),dataKey=await importAes(rawDek)
+    const wrapped=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(wrapIv)},wrappingKey,source(rawDek))
+    const keyEnvelope:VaultKeyEnvelope={version:2,algorithm:'AES-256-GCM',kdf:'argon2id',kdf_memory_kib:DEFAULT_KDF.memory,kdf_iterations:DEFAULT_KDF.iterations,kdf_parallelism:DEFAULT_KDF.parallelism,salt:encode64(salt),wrapped_key:encode64(new Uint8Array(wrapped)),wrap_iv:encode64(wrapIv)}
+    if(enableRecovery){
+      recoveryKey=recoveryCode??makeRecoveryKey()
+      const recoveryWrappingKey=await deriveRecoveryKey(recoveryKey,salt),iv=randomBytes(12)
+      const recoveryWrapped=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(iv)},recoveryWrappingKey,source(rawDek))
+      keyEnvelope.recovery_wrapped_key=encode64(new Uint8Array(recoveryWrapped));keyEnvelope.recovery_iv=encode64(iv)
+    }
+    return {keyEnvelope,dataKey,recoveryKey}
+  }finally{kdf?.fill(0);rawDek.fill(0);salt.fill(0)}
+}
+
+export async function unlockVaultDataKey(masterPassword:string,keyEnvelope:VaultKeyEnvelope):Promise<CryptoKey>{
+  const salt=decode64(keyEnvelope.salt)
+  let kdf:Uint8Array|undefined,rawDek:Uint8Array|undefined
+  try{
+    kdf=await deriveArgon2(masterPassword,salt,{memory:keyEnvelope.kdf_memory_kib,iterations:keyEnvelope.kdf_iterations,parallelism:keyEnvelope.kdf_parallelism})
+    const wrappingKey=await importAes(kdf)
+    rawDek=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(keyEnvelope.wrap_iv))},wrappingKey,source(decode64(keyEnvelope.wrapped_key))))
+    return await importAes(rawDek)
+  }finally{kdf?.fill(0);rawDek?.fill(0);salt.fill(0)}
+}
+
+export async function unlockVaultDataKeyWithRecovery(recoveryKey:string,keyEnvelope:VaultKeyEnvelope):Promise<CryptoKey>{
+  if(!keyEnvelope.recovery_wrapped_key||!keyEnvelope.recovery_iv)throw new Error('No vault recovery key is configured')
+  const salt=decode64(keyEnvelope.salt),wrappingKey=await deriveRecoveryKey(recoveryKey,salt)
+  try{
+    const rawDek=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(keyEnvelope.recovery_iv))},wrappingKey,source(decode64(keyEnvelope.recovery_wrapped_key))))
+    try{return await importAes(rawDek)}finally{rawDek.fill(0)}
+  }finally{salt.fill(0)}
+}
+
+export async function encryptVaultRecord(id:string,value:unknown,dataKey:CryptoKey):Promise<Pick<EncryptedVaultRecord,'id'|'ciphertext'|'iv'>>{
+  const iv=randomBytes(12),additionalData=encoder.encode(`zerokey-record-v2:${id}`)
+  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(iv),additionalData:source(additionalData)},dataKey,source(encoder.encode(JSON.stringify(value))))
+  return {id,ciphertext:encode64(new Uint8Array(ciphertext)),iv:encode64(iv)}
+}
+
+export async function decryptVaultRecord<T>(record:Pick<EncryptedVaultRecord,'id'|'ciphertext'|'iv'>,dataKey:CryptoKey):Promise<T>{
+  const additionalData=encoder.encode(`zerokey-record-v2:${record.id}`)
+  const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(record.iv)),additionalData:source(additionalData)},dataKey,source(decode64(record.ciphertext)))
+  return JSON.parse(decoder.decode(clear)) as T
+}
+
+export async function encryptVaultRecords(items:VaultItem[],folders:string[],dataKey:CryptoKey,onProgress:(completed:number,total:number)=>void=()=>{}):Promise<Pick<EncryptedVaultRecord,'id'|'ciphertext'|'iv'>[]>{
+  const total=items.length+1,records:Pick<EncryptedVaultRecord,'id'|'ciphertext'|'iv'>[]=[]
+  records.push(await encryptVaultRecord('__meta__',{folders},dataKey));onProgress(1,total)
+  for(const item of items){records.push(await encryptVaultRecord(item.id,item,dataKey));onProgress(records.length,total)}
+  return records
+}
+
+export async function decryptVaultRecords(records:Pick<EncryptedVaultRecord,'id'|'ciphertext'|'iv'>[],dataKey:CryptoKey):Promise<VaultContents>{
+  const items:VaultItem[]=[],seen=new Set<string>();let folders:string[]=[]
+  for(const record of records){
+    if(seen.has(record.id))throw new Error('The vault contains duplicate encrypted record IDs')
+    seen.add(record.id)
+    if(record.id==='__meta__'){
+      const metadata=await decryptVaultRecord<{folders?:unknown}>(record,dataKey)
+      folders=Array.isArray(metadata.folders)?metadata.folders.filter((folder):folder is string=>typeof folder==='string'):[]
+    }else items.push(await decryptVaultRecord<VaultItem>(record,dataKey))
   }
-  throw new Error('The decrypted vault format is invalid')
+  return {items,folders}
 }
-export async function createVault(masterPassword:string,items:VaultItem[],enableRecovery:boolean,folders:string[]=[]):Promise<NewVault>{
-  const salt=randomBytes(16),wrapIv=randomBytes(12),vaultIv=randomBytes(12),rawDek=randomBytes(32)
-  const kdf=await deriveArgon2(masterPassword,salt)
-  const wrappingKey=await importAes(kdf)
-  const dataKey=await importAes(rawDek)
-  const wrapped=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(wrapIv)},wrappingKey,source(rawDek))
-  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(vaultIv)},dataKey,source(encoder.encode(JSON.stringify({items,folders}))))
-  kdf.fill(0)
-  const envelope:VaultEnvelope={version:1,algorithm:'AES-256-GCM',kdf:'argon2id',kdf_memory_kib:DEFAULT_KDF.memory,kdf_iterations:DEFAULT_KDF.iterations,kdf_parallelism:DEFAULT_KDF.parallelism,salt:encode64(salt),wrapped_key:encode64(new Uint8Array(wrapped)),wrap_iv:encode64(wrapIv),ciphertext:encode64(new Uint8Array(ciphertext)),vault_iv:encode64(vaultIv)}
-  let recoveryKey:string|undefined
-  if(enableRecovery){
-    recoveryKey=encode64(randomBytes(32)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
-    const key=await deriveRecoveryKey(recoveryKey,salt),iv=randomBytes(12)
-    const wrappedRecovery=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(iv)},key,source(rawDek))
-    envelope.recovery_wrapped_key=encode64(new Uint8Array(wrappedRecovery));envelope.recovery_iv=encode64(iv)
-  }
-  rawDek.fill(0)
-  salt.fill(0)
-  return {envelope,dataKey,recoveryKey}
-}
-
-export async function unlockVault(masterPassword:string,envelope:VaultEnvelope):Promise<VaultContents&{dataKey:CryptoKey}>{
-  const salt=decode64(envelope.salt)
-  const kdf=await deriveArgon2(masterPassword,salt,{memory:envelope.kdf_memory_kib,iterations:envelope.kdf_iterations,parallelism:envelope.kdf_parallelism})
-  const wrappingKey=await importAes(kdf)
-  const rawDek=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(envelope.wrap_iv))},wrappingKey,source(decode64(envelope.wrapped_key))))
-  const dataKey=await importAes(rawDek)
-  const cleartext=await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(envelope.vault_iv))},dataKey,source(decode64(envelope.ciphertext)))
-  const contents=parseContents(JSON.parse(decoder.decode(cleartext)) as unknown)
-  rawDek.fill(0);kdf.fill(0);salt.fill(0)
-  return {...contents,dataKey}
-}
-
-export async function unlockWithRecovery(recoveryKey:string,envelope:VaultEnvelope):Promise<VaultContents&{dataKey:CryptoKey}>{
-  if(!envelope.recovery_wrapped_key||!envelope.recovery_iv)throw new Error('No recovery key is configured for this vault')
-  const salt=decode64(envelope.salt),key=await deriveRecoveryKey(recoveryKey,salt)
-  const rawDek=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(envelope.recovery_iv))},key,source(decode64(envelope.recovery_wrapped_key))) )
-  const dek=await importAes(rawDek)
-  const cleartext=await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(envelope.vault_iv))},dek,source(decode64(envelope.ciphertext)))
-  const contents=parseContents(JSON.parse(decoder.decode(cleartext)) as unknown)
-  rawDek.fill(0);salt.fill(0)
-  return {...contents,dataKey:dek}
-}
-
-export async function rewrapVaultKey(currentPassword:string,nextPassword:string,envelope:VaultEnvelope):Promise<VaultEnvelope>{
+export async function rewrapVaultKeyEnvelope(currentPassword:string,nextPassword:string,envelope:VaultKeyEnvelope):Promise<VaultKeyEnvelope>{
   const salt=decode64(envelope.salt)
   const previous=await deriveArgon2(currentPassword,salt,{memory:envelope.kdf_memory_kib,iterations:envelope.kdf_iterations,parallelism:envelope.kdf_parallelism})
-  let rawKey:Uint8Array|undefined
+  let rawKey:Uint8Array|undefined,next:Uint8Array|undefined
   try{
     const previousKey=await importAes(previous)
     try{rawKey=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:source(decode64(envelope.wrap_iv))},previousKey,source(decode64(envelope.wrapped_key))))}catch{throw new Error('Current master password is incorrect')}
-    const next=await deriveArgon2(nextPassword,salt,{memory:envelope.kdf_memory_kib,iterations:envelope.kdf_iterations,parallelism:envelope.kdf_parallelism})
-    try{
-      const wrappingKey=await importAes(next),iv=randomBytes(12)
-      const wrapped=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(iv)},wrappingKey,source(rawKey))
-      return {...envelope,wrapped_key:encode64(new Uint8Array(wrapped)),wrap_iv:encode64(iv)}
-    }finally{next.fill(0)}
-  }finally{previous.fill(0);salt.fill(0);rawKey?.fill(0)}
+    next=await deriveArgon2(nextPassword,salt,{memory:envelope.kdf_memory_kib,iterations:envelope.kdf_iterations,parallelism:envelope.kdf_parallelism})
+    const wrappingKey=await importAes(next),iv=randomBytes(12)
+    const wrapped=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(iv)},wrappingKey,source(rawKey))
+    return {...envelope,wrapped_key:encode64(new Uint8Array(wrapped)),wrap_iv:encode64(iv)}
+  }finally{previous.fill(0);next?.fill(0);salt.fill(0);rawKey?.fill(0)}
 }
 
-export async function updateVault(envelope:VaultEnvelope,dataKey:CryptoKey,items:VaultItem[],folders:string[]=[]):Promise<VaultEnvelope>{
-  const vaultIv=randomBytes(12)
-  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv:source(vaultIv)},dataKey,source(encoder.encode(JSON.stringify({items,folders}))))
-  return {...envelope,ciphertext:encode64(new Uint8Array(ciphertext)),vault_iv:encode64(vaultIv)}
+export type RecordRotationStage='verify'|'generate'|'encrypt'|'recovery'
+export async function rotateEncryptedRecords(masterPassword:string,recoveryKey:string|undefined,keyEnvelope:VaultKeyEnvelope,items:VaultItem[],folders:string[],onProgress:(stage:RecordRotationStage,completed:number,total:number)=>void=()=>{}):Promise<{keyEnvelope:VaultKeyEnvelope;records:Pick<EncryptedVaultRecord,'id'|'ciphertext'|'iv'>[];dataKey:CryptoKey}>{
+  const total=items.length+1
+  onProgress('verify',0,total)
+  try{await unlockVaultDataKey(masterPassword,keyEnvelope)}catch{throw new Error('Could not unlock the vault with that master password. Check it and try again.')}
+  const hasRecovery=Boolean(keyEnvelope.recovery_wrapped_key)
+  if(hasRecovery){
+    if(!recoveryKey?.trim())throw new Error('Enter your vault recovery key to preserve recovery access during rotation.')
+    try{await unlockVaultDataKeyWithRecovery(recoveryKey.trim(),keyEnvelope)}catch{throw new Error('That vault recovery key is incorrect or does not match this vault.')}
+  }
+  onProgress('generate',0,total)
+  const fresh=await createVaultKeyEnvelope(masterPassword,hasRecovery,recoveryKey?.trim())
+  onProgress('encrypt',0,total)
+  const records:Pick<EncryptedVaultRecord,'id'|'ciphertext'|'iv'>[]=[]
+  for(let index=0;index<items.length;index++){
+    records.push(await encryptVaultRecord(items[index].id,items[index],fresh.dataKey))
+    onProgress('encrypt',index+1,total)
+  }
+  records.push(await encryptVaultRecord('__meta__',{folders},fresh.dataKey))
+  onProgress(hasRecovery?'recovery':'encrypt',total,total)
+  return {keyEnvelope:fresh.keyEnvelope,records,dataKey:fresh.dataKey}
 }
 
 export function makeRecoveryKey():string{return encode64(randomBytes(32)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')}

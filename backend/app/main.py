@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import inspect, text
 
 from .config import settings
 from .database import Base, engine
@@ -14,17 +15,23 @@ from .routers import activity, auth, devices, settings as settings_router, vault
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    # Add the key-envelope field to databases created before record storage.
+    with engine.begin() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("vaults")}
+        if "key_envelope_json" not in columns:
+            connection.execute(text("ALTER TABLE vaults ADD COLUMN key_envelope_json TEXT"))
     yield
     engine.dispose()
 
 
-app = FastAPI(title="ZeroKey API", version="1.0.0", description="Zero-knowledge vault service. The API stores encrypted vault envelopes only.", lifespan=lifespan)
+app = FastAPI(title="ZeroKey API", version="1.0.0", description="Zero-knowledge vault service. The API stores client-encrypted vault records.", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.allowed_origins),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-MFA-Required"],
 )
 app.include_router(auth.router)
 app.include_router(vault.router)

@@ -25,6 +25,8 @@ def revoke_device(device_id: str, auth: AuthContext = Depends(current_auth), db:
     row = db.scalar(select(UserSession).where(UserSession.id == device_id, UserSession.user_id == auth.user.id, UserSession.revoked.is_(False)))
     if not row:
         raise HTTPException(status_code=404, detail="Device session was not found")
+    if row.id == auth.session.id:
+        raise HTTPException(status_code=409, detail="Use the sign-out action on this device to end its current session")
     row.revoked = True
     db.add(AuditEvent(user_id=auth.user.id, action="device_revoked"))
     db.commit()
