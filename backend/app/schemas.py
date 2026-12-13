@@ -18,6 +18,7 @@ class LoginIn(BaseModel):
     account_password: str = Field(min_length=1, max_length=256)
     device_name: str = Field(default="This device", max_length=120)
     totp_code: str | None = Field(default=None, min_length=6, max_length=8)
+    recovery_code: str | None = Field(default=None, min_length=8, max_length=48)
     remember: bool = False
 
 
@@ -37,8 +38,8 @@ class SessionOut(BaseModel):
     user: UserOut
 
 
-class VaultEnvelope(BaseModel):
-    version: Literal[1] = 1
+class VaultKeyEnvelope(BaseModel):
+    version: Literal[2] = 2
     algorithm: Literal["AES-256-GCM"]
     kdf: Literal["argon2id"]
     kdf_memory_kib: int = Field(ge=8192, le=262144)
@@ -47,14 +48,61 @@ class VaultEnvelope(BaseModel):
     salt: str = Field(min_length=16, max_length=128)
     wrapped_key: str = Field(min_length=32, max_length=256)
     wrap_iv: str = Field(min_length=12, max_length=64)
-    ciphertext: str = Field(max_length=7_000_000)
-    vault_iv: str = Field(min_length=12, max_length=64)
     recovery_wrapped_key: str | None = Field(default=None, max_length=256)
     recovery_iv: str | None = Field(default=None, max_length=64)
 
 
-class VaultOut(BaseModel):
-    envelope: VaultEnvelope | None
+class EncryptedVaultRecord(BaseModel):
+    id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    ciphertext: str = Field(min_length=16, max_length=7_000_000)
+    iv: str = Field(min_length=12, max_length=64)
+    version: int = Field(default=1, ge=1)
+    updated_at: datetime | None = None
+
+
+class VaultRecordPut(BaseModel):
+    ciphertext: str = Field(min_length=16, max_length=7_000_000)
+    iv: str = Field(min_length=12, max_length=64)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class VaultRecordUpsertIn(BaseModel):
+    id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    ciphertext: str = Field(min_length=16, max_length=7_000_000)
+    iv: str = Field(min_length=12, max_length=64)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class VaultRecordDeleteIn(BaseModel):
+    id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class VaultRecordBatchIn(BaseModel):
+    upserts: list[VaultRecordUpsertIn] = Field(default_factory=list, max_length=100_000)
+    deletes: list[VaultRecordDeleteIn] = Field(default_factory=list, max_length=100_000)
+
+
+class VaultRecordBatchOut(BaseModel):
+    records: list[EncryptedVaultRecord]
+    vault_version: int
+
+
+class VaultMutationOut(BaseModel):
+    vault_version: int
+    updated_at: datetime
+
+
+class VaultRecordsIn(BaseModel):
+    key_envelope: VaultKeyEnvelope
+    records: list[EncryptedVaultRecord] = Field(max_length=100_000)
+    expected_vault_version: int | None = Field(default=None, ge=0)
+
+
+class VaultStateOut(BaseModel):
+    storage_format: Literal["empty", "records"]
+    key_envelope: VaultKeyEnvelope | None = None
+    records: list[EncryptedVaultRecord] = Field(default_factory=list)
     version: int
     updated_at: datetime | None
 
@@ -95,6 +143,20 @@ class PasswordChangeIn(BaseModel):
 
 class TotpVerifyIn(BaseModel):
     code: str = Field(min_length=6, max_length=8)
+
+
+class MfaSetupIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+
+
+class PasswordResetRequestIn(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirmIn(BaseModel):
+    email: EmailStr
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+    new_password: str = Field(min_length=12, max_length=256)
 
 
 class TotpStatusOut(BaseModel):

@@ -24,11 +24,39 @@ class User(Base):
     mfa_pending_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class MfaRecoveryCode(Base):
+    __tablename__ = "mfa_recovery_codes"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    code_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PasswordResetChallenge(Base):
+    __tablename__ = "password_reset_challenges"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    code_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Vault(Base):
     __tablename__ = "vaults"
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    envelope_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # This table stores only the key envelope and vault-level sync metadata.
+    key_envelope_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class VaultRecord(Base):
+    __tablename__ = "vault_records"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    # Only individually encrypted payloads and their nonce are stored here.
+    ciphertext: Mapped[str] = mapped_column(Text)
+    iv: Mapped[str] = mapped_column(String(64))
+    version: Mapped[int] = mapped_column(Integer, default=1)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
