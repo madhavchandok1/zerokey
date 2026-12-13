@@ -19,6 +19,8 @@ class Settings:
     max_record_batch_bytes: int = 100 * 1024 * 1024
     password_reset_webhook_url: str = ""
     password_reset_webhook_secret: str = ""
+    email_verification_webhook_url: str = ""
+    email_verification_webhook_secret: str = ""
 
 
 def load_settings() -> Settings:
@@ -35,6 +37,8 @@ def load_settings() -> Settings:
         max_record_batch_bytes=int(os.getenv("ZEROKEY_MAX_RECORD_BATCH_BYTES", str(100 * 1024 * 1024))),
         password_reset_webhook_url=os.getenv("ZEROKEY_PASSWORD_RESET_WEBHOOK_URL", ""),
         password_reset_webhook_secret=os.getenv("ZEROKEY_PASSWORD_RESET_WEBHOOK_SECRET", ""),
+        email_verification_webhook_url=os.getenv("ZEROKEY_EMAIL_VERIFICATION_WEBHOOK_URL", ""),
+        email_verification_webhook_secret=os.getenv("ZEROKEY_EMAIL_VERIFICATION_WEBHOOK_SECRET", ""),
     )
 
 

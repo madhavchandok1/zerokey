@@ -18,8 +18,8 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
 from ..dependencies import AuthContext, current_auth
-from ..models import AuditEvent, MfaRecoveryCode, PasswordResetChallenge, User, UserSession, UserSettings, Vault
-from ..schemas import LoginIn, MfaSetupIn, PasswordChangeIn, PasswordResetConfirmIn, PasswordResetRequestIn, ProfilePatch, RegisterIn, SessionOut, TotpVerifyIn, UserOut
+from ..models import AuditEvent, EmailVerificationChallenge, MfaRecoveryCode, PasswordResetChallenge, User, UserSession, UserSettings, Vault
+from ..schemas import AccountDeleteIn, EmailVerificationConfirmIn, EmailVerificationRequestIn, EmailVerificationStartOut, LoginIn, MfaSetupIn, PasswordChangeIn, PasswordResetConfirmIn, PasswordResetRequestIn, ProfilePatch, RegisterIn, SessionOut, TotpVerifyIn, UserOut
 from ..security import (
     decrypt_totp_secret, encrypt_totp_secret, hash_password, hash_token,
     new_session_token, new_totp_secret, session_expiry, totp_code,
@@ -29,6 +29,7 @@ from ..security import (
 router = APIRouter(prefix="/api/auth", tags=["authentication"])
 _failed_logins: dict[str, deque[float]] = defaultdict(deque)
 _password_reset_requests: dict[str, deque[float]] = defaultdict(deque)
+_email_verification_requests: dict[str, deque[float]] = defaultdict(deque)
 logger = logging.getLogger(__name__)
 
 
@@ -72,24 +73,121 @@ def _check_password_reset_limit(key: str) -> None:
     requests.append(now)
 
 
+def _check_email_verification_limit(key: str) -> None:
+    requests = _email_verification_requests[key]
+    now = time.monotonic()
+    while requests and requests[0] < now - 3600:
+        requests.popleft()
+    if len(requests) >= 5:
+        raise HTTPException(status_code=429, detail="Too many verification requests. Try again later.")
+    requests.append(now)
+
+
 def _password_reset_code_hash(code: str) -> str:
     return hmac.new(settings.session_secret.encode(), code.encode(), hashlib.sha256).hexdigest()
 
 
-@router.post("/register", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
-def register(payload: RegisterIn, db: Session = Depends(get_db)) -> SessionOut:
+def _email_verification_code_hash(code: str) -> str:
+    return hmac.new(settings.session_secret.encode(), f"email-verification:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def _send_email_verification(user: User, db: Session) -> bool:
+    challenge = db.get(EmailVerificationChallenge, user.id)
+    now = datetime.now(timezone.utc)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    if challenge:
+        db.delete(challenge)
+        db.flush()
+    challenge = EmailVerificationChallenge(
+        user_id=user.id,
+        code_hash=_email_verification_code_hash(code),
+        expires_at=now + timedelta(minutes=10),
+        attempts=0,
+    )
+    db.add(challenge)
+    db.commit()
+    webhook_url = settings.email_verification_webhook_url
+    if not webhook_url:
+        logger.warning("Email verification webhook is not configured")
+        return False
+    headers = {"Content-Type": "application/json"}
+    webhook_secret = settings.email_verification_webhook_secret or settings.password_reset_webhook_secret
+    if webhook_secret:
+        headers["X-ZeroKey-Webhook-Secret"] = webhook_secret
+    try:
+        response = httpx.post(
+            webhook_url,
+            json={"event": "account_email_verification", "email": user.email, "full_name": user.full_name, "code": code, "expires_in_minutes": 10},
+            headers=headers,
+            timeout=8,
+        )
+        response.raise_for_status()
+    except httpx.HTTPError:
+        logger.warning("Email verification webhook delivery failed")
+        return False
+    _audit(db, user.id, "email_verification_code_sent")
+    db.commit()
+    return True
+
+
+@router.post("/register", response_model=EmailVerificationStartOut, status_code=status.HTTP_202_ACCEPTED)
+def register(payload: RegisterIn, request: Request, db: Session = Depends(get_db)) -> dict[str, object]:
     email = str(payload.email).strip().lower()
     if db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(status_code=409, detail="An account with this email already exists")
-    user = User(id=uuid4().hex, full_name=payload.full_name.strip(), email=email, account_password_hash=hash_password(payload.account_password))
+    _check_email_verification_limit(request.client.host if request.client else "unknown")
+    user = User(id=uuid4().hex, full_name=payload.full_name.strip(), email=email, account_password_hash=hash_password(payload.account_password), email_verified=False)
     db.add(user)
     db.flush()
     db.add(Vault(user_id=user.id))
     db.add(UserSettings(user_id=user.id))
     _audit(db, user.id, "account_created")
     db.commit()
-    db.refresh(user)
-    return _issue_session(db, user, payload.device_name)
+    delivery_sent = _send_email_verification(user, db)
+    return {"email": email, "delivery_sent": delivery_sent, "message": "Your account is ready. Verify your email to continue."}
+
+
+@router.post("/email-verification/request", status_code=status.HTTP_202_ACCEPTED)
+def request_email_verification(payload: EmailVerificationRequestIn, request: Request, db: Session = Depends(get_db)) -> dict[str, str]:
+    email = str(payload.email).strip().lower()
+    _check_email_verification_limit(_rate_limit_key(request, email))
+    user = db.scalar(select(User).where(User.email == email))
+    if user and not user.email_verified:
+        _send_email_verification(user, db)
+    return {"message": "If this email belongs to an account that still needs verification, a fresh code has been sent."}
+
+
+@router.post("/email-verification/resend", status_code=status.HTTP_202_ACCEPTED)
+def resend_email_verification(request: Request, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> dict[str, str]:
+    if auth.user.email_verified:
+        raise HTTPException(status_code=409, detail="This email address is already verified.")
+    _check_email_verification_limit(_rate_limit_key(request, auth.user.email))
+    _send_email_verification(auth.user, db)
+    return {"message": "A fresh verification code has been sent."}
+
+
+@router.post("/email-verification/confirm", status_code=status.HTTP_204_NO_CONTENT, response_class=Response, response_model=None)
+def confirm_email_verification(payload: EmailVerificationConfirmIn, request: Request, db: Session = Depends(get_db)) -> Response:
+    email = str(payload.email).strip().lower()
+    _check_login_limit(f"email-verification-confirm:{_rate_limit_key(request, email)}")
+    user = db.scalar(select(User).where(User.email == email))
+    challenge = db.get(EmailVerificationChallenge, user.id) if user else None
+    if not user or user.email_verified or not challenge:
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+    expires_at = challenge.expires_at if challenge.expires_at.tzinfo else challenge.expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= datetime.now(timezone.utc) or challenge.attempts >= 5:
+        db.delete(challenge)
+        db.commit()
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+    if not hmac.compare_digest(challenge.code_hash, _email_verification_code_hash(payload.code)):
+        challenge.attempts += 1
+        db.commit()
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+    user.email_verified = True
+    db.delete(challenge)
+    _audit(db, user.id, "email_verified")
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/login", response_model=SessionOut)
@@ -101,6 +199,8 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)) -> 
     if not user or not verify_password(user.account_password_hash if user else "", payload.account_password):
         _failed_logins[key].append(time.monotonic())
         raise HTTPException(status_code=401, detail="Email or account password is incorrect")
+    if not user.email_verified:
+        raise HTTPException(status_code=403, detail="Verify your email address before signing in.", headers={"X-Email-Verification-Required": "true"})
     if user.mfa_enabled:
         if not payload.totp_code and not payload.recovery_code:
             raise HTTPException(status_code=401, detail="A verification code is required", headers={"X-MFA-Required": "true"})
@@ -137,6 +237,8 @@ def logout(auth: AuthContext = Depends(current_auth), db: Session = Depends(get_
 @router.patch("/profile", response_model=UserOut)
 def update_profile(payload: ProfilePatch, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> User:
     email = str(payload.email).strip().lower()
+    if email != auth.user.email:
+        raise HTTPException(status_code=400, detail="Your sign-in email cannot be changed here.")
     collision = db.scalar(select(User.id).where(User.email == email, User.id != auth.user.id))
     if collision:
         raise HTTPException(status_code=409, detail="That email is already in use")
@@ -158,6 +260,17 @@ def change_password(payload: PasswordChangeIn, auth: AuthContext = Depends(curre
         if session.id != auth.session.id:
             session.revoked = True
     _audit(db, auth.user.id, "account_password_changed")
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.delete("/account", status_code=204, response_class=Response, response_model=None)
+def delete_account(payload: AccountDeleteIn, auth: AuthContext = Depends(current_auth), db: Session = Depends(get_db)) -> Response:
+    if not verify_password(auth.user.account_password_hash, payload.current_password):
+        raise HTTPException(status_code=400, detail="Current account password is incorrect")
+    # All user-owned tables have cascading foreign keys; this removes the account,
+    # encrypted vault records, sessions, preferences, and verification/security data.
+    db.delete(auth.user)
     db.commit()
     return Response(status_code=204)
 

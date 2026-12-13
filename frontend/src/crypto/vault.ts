@@ -25,6 +25,11 @@ async function deriveArgon2(password:string,salt:Uint8Array,params={memory:DEFAU
   })
 }
 
+export async function deriveBackupAesKey(passphrase:string,salt:Uint8Array):Promise<CryptoKey>{
+  const material=await deriveArgon2(passphrase,salt)
+  try{return await importAes(material)}finally{material.fill(0)}
+}
+
 const source=(bytes:Uint8Array)=>bytes as unknown as BufferSource
 async function importAes(raw:Uint8Array,extractable=false):Promise<CryptoKey>{return crypto.subtle.importKey('raw',source(raw),{name:'AES-GCM'},extractable,['encrypt','decrypt'])}
 async function deriveRecoveryKey(recoveryKey:string,salt:Uint8Array):Promise<CryptoKey>{

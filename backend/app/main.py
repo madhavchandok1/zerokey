@@ -20,6 +20,10 @@ async def lifespan(_app: FastAPI):
         columns = {column["name"] for column in inspect(connection).get_columns("vaults")}
         if "key_envelope_json" not in columns:
             connection.execute(text("ALTER TABLE vaults ADD COLUMN key_envelope_json TEXT"))
+        user_columns = {column["name"] for column in inspect(connection).get_columns("users")}
+        if "email_verified" not in user_columns:
+            # Preserve access for accounts created before email verification existed.
+            connection.execute(text("ALTER TABLE users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT 1"))
     yield
     engine.dispose()
 
@@ -31,7 +35,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
-    expose_headers=["X-MFA-Required"],
+    expose_headers=["X-MFA-Required", "X-Email-Verification-Required"],
 )
 app.include_router(auth.router)
 app.include_router(vault.router)

@@ -13,6 +13,20 @@ class RegisterIn(BaseModel):
     device_name: str = Field(default="This device", max_length=120)
 
 
+class EmailVerificationRequestIn(BaseModel):
+    email: EmailStr
+
+
+class EmailVerificationConfirmIn(EmailVerificationRequestIn):
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+class EmailVerificationStartOut(BaseModel):
+    email: EmailStr
+    delivery_sent: bool
+    message: str
+
+
 class LoginIn(BaseModel):
     email: EmailStr
     account_password: str = Field(min_length=1, max_length=256)
@@ -27,6 +41,7 @@ class UserOut(BaseModel):
     full_name: str
     email: EmailStr
     mfa_enabled: bool
+    email_verified: bool = True
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
 
@@ -139,6 +154,10 @@ class ProfilePatch(BaseModel):
 class PasswordChangeIn(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=12, max_length=256)
+
+
+class AccountDeleteIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
 
 
 class TotpVerifyIn(BaseModel):
