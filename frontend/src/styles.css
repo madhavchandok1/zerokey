@@ -1067,3 +1067,8 @@ body { font-size: 15px; }
 @media(max-width:560px){.data-transfer-dialog{padding:16px;max-height:94dvh}.data-transfer-mode{grid-template-columns:1fr}.data-transfer-mode button{min-height:55px}.data-transfer-summary{align-items:flex-start;flex-direction:column;gap:3px}.data-transfer-dialog .dialog-footer{align-items:stretch}.data-transfer-dialog .dialog-footer>div{justify-content:flex-end;flex-wrap:wrap}.data-transfer-dialog .dialog-footer>span{display:none}.data-transfer-format{padding:9px}.data-transfer-format small{font-size:10px}}
 .toast{top:20px;right:20px;bottom:auto;left:auto;transform:none}
 @media(max-width:560px){.toast{top:12px;right:12px;max-width:calc(100vw - 24px)}}
+@media(min-width:821px){
+  .top-leading:has(.brand) .brand.brand-link{display:flex;align-items:center;height:40px;line-height:0}
+  .top-leading:has(.brand) .brand-logo{width:144px;height:40px}
+  .top-leading:has(.brand) .breadcrumbs{height:40px;align-items:center;line-height:1;transform:none}
+}
